@@ -8,7 +8,7 @@ console = Console()
 def run_inspect(log_file: str):
     console.print(f"[bold blue]Inspecting log:[/bold blue] {log_file}")
     
-    with open(log_file, "r") as f:
+    with open(log_file, "r", encoding="utf-8") as f:
         lines = f.readlines()
         
     if not lines:
@@ -29,8 +29,10 @@ def run_inspect(log_file: str):
     total_reward = 0.0
     for line in lines[1:]:
         step_data = json.loads(line)
-        action_json = json.loads(step_data["action"])
-        cmd = action_json.get("action", {}).get("command", "unknown")
+        try:
+            cmd = str(json.loads(step_data["action"])["action"]["command"])
+        except (ValueError, KeyError, TypeError):
+            cmd = "invalid"  # agents do send malformed actions, and those are logged too
         
         table.add_row(
             str(step_data["step"]),

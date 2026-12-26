@@ -55,7 +55,7 @@ class EpisodeLogger:
         The first line is metadata, subsequent lines are steps.
         """
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        with open(file_path, "w") as f:
+        with open(file_path, "w", encoding="utf-8") as f:
             # Metadata
             f.write(json.dumps(self.metadata) + "\n")
             # Steps

@@ -24,10 +24,7 @@ def test_rewards():
             def start(self): pass
             def remove(self): pass
             def execute(self, cmd):
-                class Res:
-                    exit_code = 0
-                    output = "test_math PASSED [100%]"
-                return Res()
+                return {"exit_code": 0, "output": "test_math.py::test_add PASSED [100%]"}
             def copy_to(self, src, dst): pass
 
         env.sandbox = MockSandbox()
@@ -58,7 +55,7 @@ def test_rewards():
             log_msg("FAILURE: Complex code reward logic incorrect.")
         
         log_msg("\n--- Testing Functional Reward (Test Delta) ---")
-        env.prev_test_results = {"test_math": "FAIL"}
+        env.prev_test_results = {"test_math.py::test_add": "FAIL"}
         action = json.dumps({"action": {"command": "run_tests", "path": "tests/"}})
         obs, reward3, term, trunc, info = env.step(action)
         log_msg(f"Reward: {reward3}, Info: {info}")

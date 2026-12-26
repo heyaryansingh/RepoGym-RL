@@ -4,14 +4,17 @@ from gymnasium import spaces
 import numpy as np
 import json
 import os
+import posixpath
+import tempfile
 import time
+import uuid
 from pydantic import ValidationError
 from repogym.actions import ActionWrapper
 
 from repogym.tasks import TaskManager
 from repogym.sandbox.docker import DockerSandbox
 from repogym.grader.static import get_complexity_score, get_maintainability_score
-from repogym.grader.functional import calculate_test_reward, parse_pytest_output
+from repogym.grader.functional import calculate_test_reward, merge_results, parse_pytest_output
 from repogym.telemetry import EpisodeLogger
 
 class RepoGymEnv(gym.Env):
@@ -23,13 +26,16 @@ class RepoGymEnv(gym.Env):
     command execution, and automated testing with rich reward signals.
     """
     metadata = {"render_modes": ["human"], "render_fps": 4}
+    WORKSPACE = "/workspace"
+    MAX_TRANSCRIPT = 100000
+    COMMAND_TIMEOUT = 300  # seconds before a command is killed with exit code 124
 
     def __init__(self, render_mode=None):
         super(RepoGymEnv, self).__init__()
         
         # Placeholder spaces: will be refined in Phase 5 (Lifecycle)
         self.observation_space = spaces.Dict({
-            "transcript": spaces.Text(min_length=0, max_length=100000), # Increased limit
+            "transcript": spaces.Text(min_length=0, max_length=self.MAX_TRANSCRIPT),
             "working_directory": spaces.Text(min_length=0, max_length=1000),
         })
         
@@ -57,8 +63,13 @@ class RepoGymEnv(gym.Env):
         """
         super().reset(seed=seed)
         
+        if self.logger and self.logger.steps:
+            self._save_log()
+
         self.transcript = "Environment reset."
         self.step_count = 0
+        self.prev_test_results = {}
+        self.last_static_scores = {}
         
         # Cleanup existing sandbox
         if self.sandbox.container:
@@ -71,10 +82,11 @@ class RepoGymEnv(gym.Env):
                 self.current_task = self.task_manager.get_task(task_id)
                 self.transcript += f" Loaded task: {self.current_task.name}"
             except KeyError as e:
+                self.current_task = None
                 self.transcript += f"\n> Warning: Failed to load task. {str(e)}"
         
         # Initialize telemetry
-        episode_id = f"ep_{int(time.time())}"
+        episode_id = f"ep_{int(time.time())}_{uuid.uuid4().hex[:6]}"
         self.logger = EpisodeLogger(episode_id=episode_id, task_id=task_id)
         
         # Orchestrate sandbox
@@ -85,8 +97,13 @@ class RepoGymEnv(gym.Env):
         if self.current_task:
             self.transcript += f"\nDeploying task {self.current_task.id} to sandbox..."
             try:
-                self.sandbox.copy_to(self.current_task.repo_path_or_url, "/workspace")
+                self.sandbox.copy_to(self.current_task.repo_path_or_url, self.WORKSPACE)
                 self.transcript += " Done."
+                # Baseline, so a fix is rewarded even if the agent never ran the
+                # failing tests before making it
+                self.prev_test_results = merge_results(
+                    {}, parse_pytest_output(self._run_tests()["output"])
+                )
             except Exception as e:
                 self.transcript += f" Failed: {str(e)}"
         
@@ -118,23 +135,26 @@ class RepoGymEnv(gym.Env):
             # Route to sandbox
             res = None
             if action_obj.command == "list_files":
-                res = self.sandbox.execute(f"ls -R {action_obj.path}")
+                res = self.sandbox.execute(["ls", "-R", "--", action_obj.path])
             elif action_obj.command == "read_file":
-                res = self.sandbox.execute(f"cat {action_obj.path}")
+                res = self.sandbox.execute(["cat", "--", action_obj.path])
             elif action_obj.command == "write_file":
-                # Create a temporary file locally to copy it to the sandbox
-                temp_filename = f"temp_{int(time.time())}.txt"
-                with open(temp_filename, "w") as f:
-                    f.write(action_obj.content)
-                self.sandbox.copy_to(temp_filename, action_obj.path)
-                os.remove(temp_filename)
+                remote_path = posixpath.normpath(
+                    posixpath.join(self.WORKSPACE, action_obj.path)
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    local_path = os.path.join(tmp, "content")
+                    # newline="" stops Windows from turning \n into \r\n
+                    with open(local_path, "w", encoding="utf-8", newline="") as f:
+                        f.write(action_obj.content)
+                    self.sandbox.copy_to(local_path, remote_path)
                 res = {"exit_code": 0, "output": f"File {action_obj.path} written successfully."}
             elif action_obj.command == "run_tests":
-                test_path = action_obj.path if action_obj.path else "."
-                cmd = f"pytest {test_path}"
-                res = self.sandbox.execute(cmd)
+                res = self._run_tests(action_obj.path)
             elif action_obj.command == "run_command":
-                res = self.sandbox.execute(action_obj.cmd)
+                res = self.sandbox.execute(
+                    ["timeout", str(self.COMMAND_TIMEOUT), "sh", "-c", action_obj.cmd]
+                )
             
             if res:
                 output = res["output"] if isinstance(res, dict) else res.output
@@ -144,7 +164,9 @@ class RepoGymEnv(gym.Env):
 
                 # Functional rewards: Test deltas
                 if action_obj.command == "run_tests":
-                    current_results = parse_pytest_output(output)
+                    current_results = merge_results(
+                        self.prev_test_results, parse_pytest_output(output)
+                    )
                     test_reward = calculate_test_reward(self.prev_test_results, current_results)
                     reward += test_reward
                     self.prev_test_results = current_results
@@ -200,12 +222,34 @@ class RepoGymEnv(gym.Env):
         """
         Closes the environment and releases resources.
         """
+        self._save_log()
+        self.logger = None
+
+        if self.sandbox:
+            self.sandbox.remove()
+
+    def _save_log(self):
         if self.logger and self.log_dir:
             log_file = os.path.join(self.log_dir, f"{self.logger.episode_id}.jsonl")
             self.logger.write_jsonl(log_file)
-            
-        if self.sandbox:
-            self.sandbox.remove()
+
+    def _run_tests(self, path: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Runs pytest in the sandbox, installing it first if the image lacks it.
+        """
+        cmd = [
+            "timeout", str(self.COMMAND_TIMEOUT),
+            "python", "-m", "pytest", "-v", "--tb=short", "--color=no",
+        ]
+        if path:
+            cmd += ["--", path]
+        res = self.sandbox.execute(cmd)
+        if "No module named pytest" in res["output"]:
+            install = self.sandbox.execute(["python", "-m", "pip", "install", "-q", "pytest"])
+            if install["exit_code"] != 0:
+                raise RuntimeError(f"pytest could not be installed: {install['output']}")
+            res = self.sandbox.execute(cmd)
+        return res
 
     def _dispatch_action(self, action_str: str) -> ActionWrapper:
         """
@@ -228,8 +272,8 @@ class RepoGymEnv(gym.Env):
             Dict containing the interaction transcript and current working directory.
         """
         return {
-            "transcript": self.transcript,
-            "working_directory": "/workspace", # Constant for now
+            "transcript": self.transcript[-self.MAX_TRANSCRIPT:],
+            "working_directory": self.WORKSPACE, # Constant for now
         }
 
     def _get_info(self) -> Dict[str, Any]:
